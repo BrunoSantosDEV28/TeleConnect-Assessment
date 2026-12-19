@@ -18,29 +18,14 @@ from agents import (
 
 # ==========================================================
 # 1. CONFIGURACAO DO AMBIENTE GROQ
-# ==========================================================
 
-load_dotenv()
+# O agente somente sera criado quando uma execucao realmente
+# precisar do modelo. Importar schemas e ferramentas nao exige
+# GROQ_API_KEY.
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-if not GROQ_API_KEY:
-    raise RuntimeError("GROQ_API_KEY nao encontrada.")
-
-cliente_groq = AsyncOpenAI(
-    api_key=GROQ_API_KEY,
-    base_url="https://api.groq.com/openai/v1",
-)
-
-set_tracing_disabled(True)
-
-modelo = OpenAIChatCompletionsModel(
-    model="openai/gpt-oss-20b",
-    openai_client=cliente_groq,
-)
+_agente_cache = None
 
 
-# ==========================================================
 # 2. MODELO DOS DADOS DO CLIENTE
 # ==========================================================
 
@@ -217,92 +202,119 @@ def consultar_modelo_churn(dados: DadosCliente) -> str:
 
 
 # ==========================================================
-# 5. DEFINICAO DO AGENTE
+
+
+# ==========================================================
+# 5. INICIALIZACAO SOB DEMANDA DO AGENTE
 # ==========================================================
 
-agente = Agent(
+def obter_agente():
+    global _agente_cache
 
-    name="Agente TeleConnect - Machine Learning",
+    if _agente_cache is not None:
+        return _agente_cache
 
-    instructions="""
-Voce e um agente de decisao de churn da TeleConnect.
+    load_dotenv()
 
-Sua funcao e analisar o risco de cancelamento de clientes
-utilizando exclusivamente o modelo de Machine Learning
-disponibilizado pela API FastAPI.
+    chave = os.getenv("GROQ_API_KEY")
 
-REGRAS DE UTILIZACAO:
+    if not chave:
+        raise RuntimeError(
+            "GROQ_API_KEY nao encontrada. Configure a chave no arquivo .env."
+        )
 
-1. Quando receber os 19 atributos obrigatorios de um cliente,
-   utilize obrigatoriamente a ferramenta consultar_modelo_churn.
+    cliente_groq = AsyncOpenAI(
+        api_key=chave,
+        base_url="https://api.groq.com/openai/v1",
+    )
 
-2. Nunca invente dados, previsoes ou probabilidades.
+    set_tracing_disabled(True)
 
-3. Utilize exclusivamente os resultados retornados pela API.
+    modelo = OpenAIChatCompletionsModel(
+        model="openai/gpt-oss-20b",
+        openai_client=cliente_groq,
+    )
 
-4. previsao = 1 significa cliente com indicacao de churn.
-   previsao = 0 significa cliente sem indicacao de churn.
+    _agente_cache = Agent(
+        name="Agente TeleConnect - Machine Learning",
+        instructions="""
+    Voce e um agente de decisao de churn da TeleConnect.
 
-5. A probabilidade deve ser apresentada como estimativa,
-   nunca como certeza de cancelamento.
+    Sua funcao e analisar o risco de cancelamento de clientes
+    utilizando exclusivamente o modelo de Machine Learning
+    disponibilizado pela API FastAPI.
 
-TRATAMENTO DE ERROS:
+    REGRAS DE UTILIZACAO:
 
-6. Se a ferramenta retornar um campo "erro", informe
-   que nao foi possivel realizar a analise.
+    1. Quando receber os 19 atributos obrigatorios de um cliente,
+       utilize obrigatoriamente a ferramenta consultar_modelo_churn.
 
-7. Nesse caso, status_analise deve ser "erro".
+    2. Nunca invente dados, previsoes ou probabilidades.
 
-8. Em caso de erro, previsao e probabilidade_churn
-   devem ser null.
+    3. Utilize exclusivamente os resultados retornados pela API.
 
-9. Oriente o time de retencao a tentar novamente
-   quando a API estiver indisponivel.
+    4. previsao = 1 significa cliente com indicacao de churn.
+       previsao = 0 significa cliente sem indicacao de churn.
 
-10. Nunca utilize uma analise heuristica como substituta
-    do modelo de Machine Learning.
+    5. A probabilidade deve ser apresentada como estimativa,
+       nunca como certeza de cancelamento.
 
-11. Se a API retornar status HTTP de erro ou dados invalidos,
-    nao apresente uma previsao como se fosse valida.
+    TRATAMENTO DE ERROS:
 
-12. Se os dados necessarios para a previsao estiverem incompletos,
-    nao execute a ferramenta.
+    6. Se a ferramenta retornar um campo "erro", informe
+       que nao foi possivel realizar a analise.
 
-13. Nesse caso, status_analise deve ser "pendente".
+    7. Nesse caso, status_analise deve ser "erro".
 
-14. previsao e probabilidade_churn devem ser null.
+    8. Em caso de erro, previsao e probabilidade_churn
+       devem ser null.
 
-15. Informe exatamente quais dados estao faltando
-    para realizar a previsao.
+    9. Oriente o time de retencao a tentar novamente
+       quando a API estiver indisponivel.
 
-16. Nunca considere o identificador do cliente como
-    substituto dos atributos necessarios ao modelo.
+    10. Nunca utilize uma analise heuristica como substituta
+        do modelo de Machine Learning.
 
-FORMATO:
+    11. Se a API retornar status HTTP de erro ou dados invalidos,
+        nao apresente uma previsao como se fosse valida.
 
-Retorne exclusivamente um objeto JSON valido, sem Markdown,
-sem blocos de codigo e sem texto antes ou depois do JSON.
+    12. Se os dados necessarios para a previsao estiverem incompletos,
+        nao execute a ferramenta.
 
-O JSON deve possuir exatamente os seguintes campos:
+    13. Nesse caso, status_analise deve ser "pendente".
 
-{
-    "resposta": "mensagem para o time de retencao",
-    "status_analise": "sucesso, erro ou pendente",
-    "previsao": 0,
-    "probabilidade_churn": 0.85,
-    "justificativa": "justificativa baseada no retorno da API"
-}
+    14. previsao e probabilidade_churn devem ser null.
 
-Quando ocorrer erro ou pendencia:
-- status_analise deve ser "erro" ou "pendente", conforme o caso.
-- previsao deve ser null.
-- probabilidade_churn deve ser null.
+    15. Informe exatamente quais dados estao faltando
+        para realizar a previsao.
 
-Nunca invente previsoes ou probabilidades.
-""",
+    16. Nunca considere o identificador do cliente como
+        substituto dos atributos necessarios ao modelo.
 
-    model=modelo,
+    FORMATO:
 
-    tools=[consultar_modelo_churn],
+    Retorne exclusivamente um objeto JSON valido, sem Markdown,
+    sem blocos de codigo e sem texto antes ou depois do JSON.
 
-)
+    O JSON deve possuir exatamente os seguintes campos:
+
+    {
+        "resposta": "mensagem para o time de retencao",
+        "status_analise": "sucesso, erro ou pendente",
+        "previsao": 0,
+        "probabilidade_churn": 0.85,
+        "justificativa": "justificativa baseada no retorno da API"
+    }
+
+    Quando ocorrer erro ou pendencia:
+    - status_analise deve ser "erro" ou "pendente", conforme o caso.
+    - previsao deve ser null.
+    - probabilidade_churn deve ser null.
+
+    Nunca invente previsoes ou probabilidades.
+    """,
+        model=modelo,
+        tools=[consultar_modelo_churn],
+    )
+
+    return _agente_cache

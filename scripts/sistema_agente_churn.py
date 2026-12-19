@@ -1,13 +1,15 @@
 
 import asyncio
+import json
 import re
 import unicodedata
 
-from uuid import uuid4
+from pydantic import ValidationError
 
-from agents import Runner, SQLiteSession
 
-from scripts.agente_api import agente, RespostaChurn
+from agents import Runner, SQLiteSession, ModelSettings
+
+from scripts.agente_api import obter_agente, RespostaChurn, DadosCliente
 
 from scripts.memoria import (
     DB_PATH,
@@ -81,6 +83,42 @@ def solicita_estrategia_retencao(pergunta):
         termo in texto
         for termo in termos_retencao
     )
+def solicita_nova_previsao(pergunta):
+    """
+    Identifica solicitacoes explicitas de uma nova
+    previsao de churn.
+    """
+
+    texto = normalizar_pergunta(pergunta)
+
+    termos_previsao = (
+        "nova previsao",
+        "fazer uma previsao",
+        "realizar uma previsao",
+        "gerar uma previsao",
+        "previsao de churn",
+        "previsao de cancelamento",
+        "prever churn",
+        "prever cancelamento",
+        "calcular risco de churn",
+        "calcular probabilidade de churn",
+        "probabilidade de churn",
+        "probabilidade de cancelamento",
+        "estimar churn",
+        "estimar cancelamento",
+        "executar modelo de previsao",
+        "executar o modelo de previsao",
+        "execute o modelo de previsao",
+        "rodar modelo de previsao",
+        "rodar o modelo de previsao",
+        "rode o modelo de previsao",
+        "analisar risco de churn",
+    )
+
+    return any(
+        termo in texto
+        for termo in termos_previsao
+    )
 
 
 # ==========================================================
@@ -115,63 +153,33 @@ def criar_resposta_pendente(mensagem, justificativa):
 
 def validar_resposta(resultado):
 
-    try:
+    resposta = RespostaChurn.model_validate_json(resultado)
 
-        resposta = RespostaChurn.model_validate_json(
-            resultado
-        )
+    if resposta.status_analise in ("erro", "pendente"):
 
-        if resposta.status_analise == "erro":
+        resposta.previsao = None
+        resposta.probabilidade_churn = None
 
-            resposta.previsao = None
-            resposta.probabilidade_churn = None
+    elif resposta.status_analise == "sucesso":
 
-        elif resposta.status_analise == "pendente":
+        if (
+            resposta.previsao not in (0, 1)
+            or resposta.probabilidade_churn is None
+            or not 0 <= resposta.probabilidade_churn <= 1
+        ):
 
-            resposta.previsao = None
-            resposta.probabilidade_churn = None
-
-        elif resposta.status_analise == "sucesso":
-
-            if (
-                resposta.previsao not in (0, 1)
-                or resposta.probabilidade_churn is None
-                or not 0 <= resposta.probabilidade_churn <= 1
-            ):
-
-                return criar_resposta_erro(
-                    "A analise nao foi concluida corretamente.",
-                    (
-                        "A resposta de sucesso nao apresentou "
-                        "uma previsao valida e uma probabilidade "
-                        "entre 0 e 1."
-                    )
-                )
-
-        else:
-
-            return criar_resposta_erro(
-                "O agente retornou um estado de analise invalido.",
-                f"Status recebido: {resposta.status_analise}"
+            raise ValueError(
+                "Resposta de sucesso sem previsao valida "
+                "ou probabilidade entre 0 e 1."
             )
 
-        return resposta
+    else:
 
-    except Exception as erro:
-
-        return criar_resposta_erro(
-            "Nao foi possivel validar a resposta da analise.",
-            (
-                "Falha na validacao da resposta estruturada: "
-                f"{type(erro).__name__}: {erro}"
-            )
+        raise ValueError(
+            f"Status de analise invalido: {resposta.status_analise}"
         )
 
-
-# ==========================================================
-# 5. PREPARACAO DO CONTEXTO
-# ==========================================================
-
+    return resposta
 def preparar_entrada_agente(
     cliente_id,
     pergunta,
@@ -367,234 +375,336 @@ async def executar_sistema():
     # ------------------------------------------------------
 
     sessao = SQLiteSession(
-        f"{NOME_SESSAO}_{cliente_id}_{uuid4().hex}",
+        f"{NOME_SESSAO}_{cliente_id}",
         str(DB_PATH)
     )
 
-    # ------------------------------------------------------
-    # RECUPERAR MEMORIA DE LONGO PRAZO
-    # ------------------------------------------------------
+    try:
+        # ------------------------------------------------------
+        # RECUPERAR MEMORIA DE LONGO PRAZO
+        # ------------------------------------------------------
 
-    print("\nRecuperando historico do cliente...")
+        print("\nRecuperando historico do cliente...")
 
-    interacoes = recuperar_memoria(
-        cliente_id,
-        limite=LIMITE_MEMORIA
-    )
-
-    contexto = formatar_contexto(interacoes)
-
-    print("\n===== HISTORICO RECUPERADO =====")
-
-    print(contexto)
-
-    # ------------------------------------------------------
-    # RECEBER SOLICITACAO
-    # ------------------------------------------------------
-
-    pergunta = input(
-        "\nDigite a solicitacao do time de retencao: "
-    ).strip()
-
-    if not pergunta:
-
-        print("[ERRO] A pergunta nao pode estar vazia.")
-        return
-
-    # ------------------------------------------------------
-    # IDENTIFICAR INTENCAO
-    # ------------------------------------------------------
-
-    consulta_historico = pergunta_sobre_historico(
-        pergunta
-    )
-
-    estrategia_retencao = solicita_estrategia_retencao(
-        pergunta
-    )
-
-    interacoes_relevantes = filtrar_interacoes_relevantes(
-        pergunta,
-        interacoes
-    )
-
-    # O contexto historico sera utilizado quando:
-    # - a pergunta mencionar explicitamente o historico; OU
-    # - houver uma solicitacao de estrategia de retencao;
-    # - e existirem interacoes relevantes.
-
-    usar_historico = (
-        bool(interacoes_relevantes)
-        and (
-            consulta_historico
-            or estrategia_retencao
-        )
-    )
-
-    registrar_resposta = True
-    falha_tecnica = False
-
-    print("\n===== CLASSIFICACAO DA SOLICITACAO =====")
-
-    print(f"Consulta historica: {consulta_historico}")
-    print(f"Estrategia de retencao: {estrategia_retencao}")
-    print(f"Interacoes relevantes: {len(interacoes_relevantes)}")
-    print(f"Utilizar historico: {usar_historico}")
-
-    # ------------------------------------------------------
-    # VERIFICAR CONSULTA HISTORICA SEM REGISTRO
-    # ------------------------------------------------------
-
-    if consulta_historico and not interacoes_relevantes:
-
-        resposta = criar_resposta_erro(
-            "Nao encontrei uma analise anterior relevante "
-            "para este cliente.",
-            (
-                "A memoria de longo prazo nao possui registros "
-                "relacionados ao assunto solicitado."
-            )
-        )
-
-        registrar_resposta = False
-
-    else:
-
-        # --------------------------------------------------
-        # SELECIONAR CONTEXTO
-        # --------------------------------------------------
-
-        if usar_historico:
-
-            contexto_agente = formatar_contexto(
-                interacoes_relevantes
-            )
-
-            print("\n[OK] Utilizando historico relevante do cliente.")
-
-        else:
-
-            contexto_agente = (
-                "Nenhum historico relevante foi selecionado "
-                "para esta solicitacao. Para uma nova previsao, "
-                "os atributos obrigatorios devem ser fornecidos."
-            )
-
-            print(
-                "\n[INFO] Solicitacao sera tratada como "
-                "uma nova analise."
-            )
-
-        # --------------------------------------------------
-        # PREPARAR ENTRADA
-        # --------------------------------------------------
-
-        entrada_agente = preparar_entrada_agente(
+        interacoes = recuperar_memoria(
             cliente_id,
-            pergunta,
-            contexto_agente,
-            modo_historico=usar_historico
+            limite=LIMITE_MEMORIA
         )
 
-        # --------------------------------------------------
-        # EXECUTAR AGENTE
-        # --------------------------------------------------
+        contexto = formatar_contexto(interacoes)
 
-        print("\nExecutando agente de decisao de churn...")
+        print("\n===== HISTORICO RECUPERADO =====")
 
-        try:
+        print(contexto)
 
-            resultado = await Runner.run(
-                agente,
-                input=entrada_agente,
-                session=sessao
+        # ------------------------------------------------------
+        # RECEBER SOLICITACAO
+        # ------------------------------------------------------
+
+        pergunta = input(
+            "\nDigite a solicitacao do time de retencao: "
+        ).strip()
+
+        if not pergunta:
+
+            print("[ERRO] A pergunta nao pode estar vazia.")
+            return
+
+        # ------------------------------------------------------
+        # IDENTIFICAR INTENCAO
+        # ------------------------------------------------------
+
+        consulta_historico = pergunta_sobre_historico(
+            pergunta
+        )
+
+        estrategia_retencao = solicita_estrategia_retencao(
+            pergunta
+        )
+
+        interacoes_relevantes = filtrar_interacoes_relevantes(
+            pergunta,
+            interacoes
+        )
+
+        # O contexto historico sera utilizado quando:
+        # - a pergunta mencionar explicitamente o historico; OU
+        # - houver uma solicitacao de estrategia de retencao;
+        # - e existirem interacoes relevantes.
+
+        nova_previsao = solicita_nova_previsao(pergunta)
+
+        usar_historico = (
+            not nova_previsao
+            and bool(interacoes_relevantes)
+            and (
+                consulta_historico
+                or estrategia_retencao
             )
+        )
 
-            print("\n===== RESPOSTA ORIGINAL DO AGENTE =====")
+        registrar_resposta = True
+        falha_tecnica = False
 
-            print(resultado.final_output)
+        print("\n===== CLASSIFICACAO DA SOLICITACAO =====")
 
-            resposta = validar_resposta(
-                resultado.final_output
-            )
+        print(f"Consulta historica: {consulta_historico}")
+        print(f"Estrategia de retencao: {estrategia_retencao}")
+        print(f"Nova previsao: {nova_previsao}")
+        print(f"Interacoes relevantes: {len(interacoes_relevantes)}")
+        print(f"Utilizar historico: {usar_historico}")
 
-        except Exception as erro:
+        dados_cliente = None
+        erro_dados = None
+
+        if nova_previsao:
+
+            print("\n===== DADOS PARA NOVA PREVISAO =====")
+            print("Informe os 19 atributos em um unico JSON.")
+
+            json_bruto = input("\nCole o JSON: ").strip()
+
+            try:
+
+                dados_cliente = DadosCliente.model_validate(
+                    json.loads(json_bruto)
+                )
+
+                print("[OK] Os 19 atributos foram validados.")
+
+            except json.JSONDecodeError as erro:
+
+                erro_dados = (
+                    f"JSON invalido: {erro.msg} "
+                    f"(linha {erro.lineno}, coluna {erro.colno})."
+                )
+
+            except ValidationError as erro:
+
+                detalhes = "\n".join(
+                    (
+                        f"- {'.'.join(str(parte) for parte in item['loc'])}: "
+                        f"{item['msg']}"
+                    )
+                    for item in erro.errors()
+                )
+
+                erro_dados = (
+                    "Os dados do cliente nao atendem ao contrato "
+                    "de validacao dos 19 atributos:\n"
+                    f"{detalhes}"
+                )
+
+            except (TypeError, ValueError) as erro:
+
+                erro_dados = (
+                    f"Dados invalidos: {type(erro).__name__}: {erro}"
+                )
+
+            if erro_dados:
+                print("\n[ERRO DE VALIDACAO]")
+                print(erro_dados)
+
+        # ------------------------------------------------------
+        # VERIFICAR CONSULTA HISTORICA SEM REGISTRO
+        # ------------------------------------------------------
+
+        if (
+            consulta_historico
+            and not nova_previsao
+            and not interacoes_relevantes
+        ):
 
             resposta = criar_resposta_erro(
+                "Nao encontrei uma analise anterior relevante "
+                "para este cliente.",
                 (
-                    "Nao foi possivel concluir a analise "
-                    "de churn neste momento. Verifique a "
-                    "disponibilidade dos servicos e tente novamente."
-                ),
-                (
-                    "Falha durante a execucao do agente: "
-                    f"{type(erro).__name__}: {erro}"
+                    "A memoria de longo prazo nao possui registros "
+                    "relacionados ao assunto solicitado."
                 )
             )
 
-            falha_tecnica = True
             registrar_resposta = False
 
-    # ------------------------------------------------------
-    # EXIBIR RESULTADO
-    # ------------------------------------------------------
+        elif nova_previsao and erro_dados:
 
-    print("\n===== RESULTADO DA ANALISE =====")
+            resposta = criar_resposta_pendente(
+                "Nao foi possivel iniciar a previsao. "
+                "Corrija os dados informados e tente novamente.",
+                erro_dados
+            )
 
-    print(
-        resposta.model_dump_json(
-            indent=4
+            print(
+                "\n[AVISO] Runner.run() nao sera executado "
+                "porque os dados nao passaram pela validacao."
+            )
+
+        else:
+
+            # --------------------------------------------------
+            # SELECIONAR CONTEXTO
+            # --------------------------------------------------
+
+            if usar_historico:
+
+                contexto_agente = formatar_contexto(
+                    interacoes_relevantes
+                )
+
+                print("\n[OK] Utilizando historico relevante do cliente.")
+
+            else:
+
+                contexto_agente = (
+                    "Nenhum historico relevante foi selecionado "
+                    "para esta solicitacao. Para uma nova previsao, "
+                    "os atributos obrigatorios devem ser fornecidos."
+                )
+
+                print(
+                    "\n[INFO] Solicitacao sera tratada como "
+                    "uma nova analise."
+                )
+
+            # --------------------------------------------------
+            # PREPARAR ENTRADA
+            # --------------------------------------------------
+
+            pergunta_agente = pergunta
+
+            if nova_previsao:
+
+                dados_json = dados_cliente.model_dump_json()
+
+                pergunta_agente = (
+                    f"{pergunta}\n\n"
+                    "DADOS DO CLIENTE VALIDADOS PELO PYDANTIC "
+                    "(19 ATRIBUTOS):\n"
+                    f"{dados_json}\n\n"
+                    "Utilize exatamente estes dados na ferramenta "
+                    "consultar_modelo_churn. Nao altere nem complete "
+                    "nenhum atributo."
+                )
+
+            entrada_agente = preparar_entrada_agente(
+                cliente_id,
+                pergunta_agente,
+                contexto_agente,
+                modo_historico=usar_historico
+            )
+
+            # --------------------------------------------------
+            # EXECUTAR AGENTE
+            # --------------------------------------------------
+
+            print("\nExecutando agente de decisao de churn...")
+
+            try:
+
+                agente = obter_agente()
+                agente_execucao = agente
+
+                if nova_previsao:
+                    agente_execucao = agente.clone(
+                        model_settings=ModelSettings(
+                            tool_choice="required"
+                        )
+                    )
+
+                resultado = await Runner.run(
+                    agente_execucao,
+                    input=entrada_agente,
+                    session=sessao
+                )
+
+                print("\n===== RESPOSTA ORIGINAL DO AGENTE =====")
+
+                print(resultado.final_output)
+
+                resposta = validar_resposta(
+                    resultado.final_output
+                )
+
+            except Exception as erro:
+
+                resposta = criar_resposta_erro(
+                    (
+                        "Nao foi possivel concluir a analise "
+                        "de churn neste momento. Verifique a "
+                        "disponibilidade dos servicos e tente novamente."
+                    ),
+                    (
+                        "Falha durante a execucao do agente: "
+                        f"{type(erro).__name__}: {erro}"
+                    )
+                )
+
+                falha_tecnica = True
+                registrar_resposta = False
+
+        # ------------------------------------------------------
+        # EXIBIR RESULTADO
+        # ------------------------------------------------------
+
+        print("\n===== RESULTADO DA ANALISE =====")
+
+        print(
+            resposta.model_dump_json(
+                indent=4
+            )
         )
-    )
 
-    # ------------------------------------------------------
-    # SALVAR INTERACAO
-    # ------------------------------------------------------
+        # ------------------------------------------------------
+        # SALVAR INTERACAO
+        # ------------------------------------------------------
 
-    if registrar_resposta:
+        if registrar_resposta:
 
-        salvar_interacao(
+            salvar_interacao(
+                cliente_id,
+                pergunta,
+                resposta.model_dump_json()
+            )
+
+        elif falha_tecnica:
+
+            print(
+                "\n[AVISO] Falha tecnica: "
+                "a interacao nao foi salva na memoria."
+            )
+
+        else:
+
+            print(
+                "\n[AVISO] Consulta historica sem registro "
+                "relevante. Interacao nao armazenada."
+            )
+
+        # ------------------------------------------------------
+        # EXIBIR ESTADO DA MEMORIA
+        # ------------------------------------------------------
+
+        total = contar_interacoes(cliente_id)
+
+        memoria_atualizada = recuperar_memoria(
             cliente_id,
-            pergunta,
-            resposta.model_dump_json()
+            limite=LIMITE_MEMORIA
         )
 
-    elif falha_tecnica:
+        print("\n===== ESTADO DA MEMORIA =====")
+
+        print(f"Cliente: {cliente_id}")
+        print(f"Total de interacoes: {total}")
 
         print(
-            "\n[AVISO] Falha tecnica: "
-            "a interacao nao foi salva na memoria."
+            f"Interacoes recuperadas: "
+            f"{len(memoria_atualizada)}"
         )
 
-    else:
+        print("\n===== FIM DO EXERCICIO 14 =====")
 
-        print(
-            "\n[AVISO] Consulta historica sem registro "
-            "relevante. Interacao nao armazenada."
-        )
-
-    # ------------------------------------------------------
-    # EXIBIR ESTADO DA MEMORIA
-    # ------------------------------------------------------
-
-    total = contar_interacoes(cliente_id)
-
-    memoria_atualizada = recuperar_memoria(
-        cliente_id,
-        limite=LIMITE_MEMORIA
-    )
-
-    print("\n===== ESTADO DA MEMORIA =====")
-
-    print(f"Cliente: {cliente_id}")
-    print(f"Total de interacoes: {total}")
-
-    print(
-        f"Interacoes recuperadas: "
-        f"{len(memoria_atualizada)}"
-    )
-
-    print("\n===== FIM DO EXERCICIO 14 =====")
+    finally:
+        sessao.close()
 
 
 # ==========================================================

@@ -32,7 +32,7 @@ de IA e memória persistente.
   ---------------------------- ---------------------------------------
   Python 3.13.17               Linguagem
   pandas 3.1.2 / NumPy 2.5.5   Manipulação e operações numéricas
-  scikit-learn 1.10.0          Pré-processamento, modelos e métricas
+  scikit-learn 1.9.1          Pré-processamento, modelos e métricas
   Jupyter Notebook             Exercícios 1--7
   FastAPI / Uvicorn            API HTTP
   Pydantic                     Validação de dados e respostas
@@ -238,8 +238,7 @@ python -m scripts.sistema_agente_churn
 Compilação:
 
 ``` powershell
-python -m py_compile scripts/*.py
-```
+python -m compileall -q scripts
 
 Swagger: `http://127.0.0.1:8000/docs`
 

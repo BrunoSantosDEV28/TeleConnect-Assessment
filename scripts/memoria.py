@@ -4,13 +4,13 @@ import json
 import re
 import sqlite3
 import unicodedata
+from contextlib import closing
 
 from pathlib import Path
 from datetime import datetime
 
 from agents import Runner, SQLiteSession
 
-from scripts.agente_api import agente
 
 
 # ==========================================================
@@ -68,7 +68,7 @@ def normalizar_texto(texto):
 
 def inicializar_banco():
 
-    with sqlite3.connect(DB_PATH) as conexao:
+    with closing(sqlite3.connect(DB_PATH)) as conexao:
 
         conexao.execute("""
             CREATE TABLE IF NOT EXISTS memoria_clientes (
@@ -138,7 +138,7 @@ def salvar_interacao(cliente_id, mensagem, resposta):
         timespec="seconds"
     )
 
-    with sqlite3.connect(DB_PATH) as conexao:
+    with closing(sqlite3.connect(DB_PATH)) as conexao:
 
         conexao.execute("""
             INSERT INTO memoria_clientes (
@@ -170,7 +170,7 @@ def recuperar_memoria(cliente_id, limite=LIMITE_MEMORIA):
 
     cliente_id = normalizar_cliente_id(cliente_id)
 
-    with sqlite3.connect(DB_PATH) as conexao:
+    with closing(sqlite3.connect(DB_PATH)) as conexao:
 
         conexao.row_factory = sqlite3.Row
 
@@ -200,7 +200,7 @@ def contar_interacoes(cliente_id):
 
     cliente_id = normalizar_cliente_id(cliente_id)
 
-    with sqlite3.connect(DB_PATH) as conexao:
+    with closing(sqlite3.connect(DB_PATH)) as conexao:
 
         resultado = conexao.execute("""
             SELECT COUNT(*)
@@ -574,8 +574,14 @@ NOVA PERGUNTA DO CLIENTE:
 
         print("\nExecutando agente com memoria...")
 
+        # Mantem o comportamento do exercicio e cria o agente
+        # somente quando a execucao com LLM for realmente necessaria.
+        from scripts.agente_api import obter_agente
+
+        agente_exercicio = obter_agente()
+
         resultado = await Runner.run(
-            agente,
+            agente_exercicio,
             input=entrada_agente,
             session=sessao
         )

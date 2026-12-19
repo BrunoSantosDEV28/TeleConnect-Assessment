@@ -21,3 +21,10 @@ venv/
 # Logs e temporários
 *.log
 *.tmp
+*.backup-*
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
